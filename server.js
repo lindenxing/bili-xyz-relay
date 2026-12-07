@@ -50,7 +50,7 @@ app.get('/', (req, res) => {
 		ok: true,
 		service: 'bili-xyz-relay',
 		authConfigured: RELAY_KEY.length > 0,
-		endpoints: ['/bilibili/watchlater/:uid', '/xiaoyuzhou/picks', '/diag'],
+		endpoints: ['/bilibili/watchlater/:uid', '/xiaoyuzhou/picks', '/xiaoyuzhou/podcast/:id', '/diag'],
 	});
 });
 
@@ -253,8 +253,72 @@ app.get('/xiaoyuzhou/picks', async (req, res) => {
 	}
 });
 
-app.listen(PORT, () => {
-	console.log(`  RELAY_KEY: ${RELAY_KEY ? 'set' : 'MISSING（除 / 外的端点将返回 503）'}`);
+// ---------- 小宇宙播客页面（供 Cloudflare Worker 解析） ----------
+// 只需取公开页面 HTML，页面内 __NEXT_DATA__ 含完整 podcast 数据，无需登录态。
+const XYZ_ID_PATTERN = /^[a-f0-9]{24}$/;
+
+async function fetchXyzPage(url) {
+	const r = await fetch(url, {
+		headers: {
+			'User-Agent': UA_DESKTOP,
+			Accept: 'text/html,application/xhtml+xml',
+			'Accept-Language': 'zh-CN,zh;q=0.9',
+		},
+		redirect: 'follow',
+		signal: withTimeout(15000),
+	});
+	const html = await r.text();
+	return { status: r.status, html };
+}
+
+function extractPodcast(html) {
+	const m = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+	if (!m) return null;
+	try {
+		const j = JSON.parse(m[1]);
+		return j?.props?.pageProps || null;
+	} catch {
+		return null;
+	}
+}
+
+app.get('/xiaoyuzhou/podcast/:id', async (req, res) => {
+	const { id } = req.params;
+	if (!XYZ_ID_PATTERN.test(id)) {
+		return res.status(400).json({ ok: false, error: 'id 必须是 24 位十六进制（pid 或 eid）' });
+	}
+
+	try {
+		// 先按 pid（播客）取，失败再按 eid（单集）取
+		let page = await fetchXyzPage(`https://www.xiaoyuzhoufm.com/podcast/${id}`);
+		let pageProps = page.status === 200 ? extractPodcast(page.html) : null;
+		let usedUrl = `https://www.xiaoyuzhoufm.com/podcast/${id}`;
+
+		if (!pageProps?.podcast) {
+			const ep = await fetchXyzPage(`https://www.xiaoyuzhoufm.com/episode/${id}`);
+			const epProps = ep.status === 200 ? extractPodcast(ep.html) : null;
+			if (epProps?.episode?.podcast) {
+				pageProps = epProps;
+				usedUrl = `https://www.xiaoyuzhoufm.com/episode/${id}`;
+			}
+		}
+
+		if (!pageProps?.podcast) {
+			return res.status(404).json({
+				ok: false,
+				error: 'podcast not found',
+				hint: `page returned no pageProps.podcast (podcast HTTP ${page.status})`,
+			});
+		}
+
+		res.set('Cache-Control', 'public, max-age=300');
+		res.json({ ok: true, source: 'xiaoyuzhou-page', url: usedUrl, pageProps });
+	} catch (e) {
+		res.status(502).json({ ok: false, error: '请求小宇宙页面失败: ' + e.message });
+	}
+});
+
+app.listen(PORT, () => {	console.log(`  RELAY_KEY: ${RELAY_KEY ? 'set' : 'MISSING（除 / 外的端点将返回 503）'}`);
 	console.log(`bili-xyz-relay listening on ${PORT}`);
 	console.log(`  BILIBILI_COOKIE: ${BILI_COOKIE ? 'set (' + BILI_COOKIE.length + ' chars)' : 'MISSING'}`);
 	console.log(`  XIAOYUZHOU_TOKEN: ${XYZ_TOKEN ? 'set (' + XYZ_TOKEN.length + ' chars)' : 'MISSING'}`);
