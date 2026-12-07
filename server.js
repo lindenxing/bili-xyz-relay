@@ -1,4 +1,5 @@
 import express from 'express';
+import crypto from 'node:crypto';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -31,15 +32,24 @@ async function fetchJson(url, options = {}) {
 	return { status: resp.status, json, text };
 }
 
+// ---------- 鉴权 ----------
+const RELAY_KEY = (process.env.RELAY_KEY || '').trim();
+const keyMatches = (a, b) =>
+	crypto.timingSafeEqual(crypto.createHash('sha256').update(a).digest(), crypto.createHash('sha256').update(b).digest());
+
+app.use((req, res, next) => {
+	if (req.path === '/') return next();
+	if (!RELAY_KEY) return res.status(503).json({ error: '未配置 RELAY_KEY' });
+	if (!keyMatches(req.get('x-relay-key') || '', RELAY_KEY)) return res.status(401).json({ error: 'unauthorized' });
+	next();
+});
+
 // ---------- 健康检查 ----------
 app.get('/', (req, res) => {
 	res.json({
 		ok: true,
 		service: 'bili-xyz-relay',
-		hasBiliCookie: BILI_COOKIE.length > 0,
-		biliCookieLen: BILI_COOKIE.length,
-		hasXyzToken: XYZ_TOKEN.length > 0,
-		xyzTokenLen: XYZ_TOKEN.length,
+		authConfigured: RELAY_KEY.length > 0,
 		endpoints: ['/bilibili/watchlater/:uid', '/xiaoyuzhou/picks', '/diag'],
 	});
 });
@@ -142,10 +152,19 @@ app.get('/bilibili/watchlater/:uid', async (req, res) => {
 });
 
 // ---------- 小宇宙编辑精选 ----------
-async function getXyzAccessToken(force = false) {
-	if (!force && xyzAccessToken && Date.now() < xyzAccessExpires) {
-		return xyzAccessToken;
+let xyzRefreshing = null;
+
+async function getXyzAccessToken() {
+	if (xyzAccessToken && Date.now() < xyzAccessExpires) return xyzAccessToken;
+	if (!xyzRefreshing) {
+		xyzRefreshing = refreshXyzAccessToken().finally(() => {
+			xyzRefreshing = null;
+		});
 	}
+	return xyzRefreshing;
+}
+
+async function refreshXyzAccessToken() {
 	const r = await fetchJson('https://api.xiaoyuzhoufm.com/app_auth_tokens.refresh', {
 		method: 'POST',
 		headers: {
@@ -179,13 +198,7 @@ app.get('/xiaoyuzhou/picks', async (req, res) => {
 	}
 
 	try {
-		let at;
-		try {
-			at = await getXyzAccessToken();
-		} catch (e) {
-			// access_token 可能失效，强制刷新一次
-			at = await getXyzAccessToken(true);
-		}
+		const at = await getXyzAccessToken();
 
 		const r = await fetchJson('https://api.xiaoyuzhoufm.com/v1/editor-pick/list', {
 			method: 'POST',
@@ -200,6 +213,10 @@ app.get('/xiaoyuzhou/picks', async (req, res) => {
 			body: '{}',
 		});
 
+		if (r.status === 401) {
+			xyzAccessToken = null;
+			xyzAccessExpires = 0;
+		}
 		if (r.status !== 200 || !r.json) {
 			return res.status(502).json({ error: `小宇宙返回 HTTP ${r.status}`, raw: r.text.slice(0, 200) });
 		}
@@ -237,6 +254,7 @@ app.get('/xiaoyuzhou/picks', async (req, res) => {
 });
 
 app.listen(PORT, () => {
+	console.log(`  RELAY_KEY: ${RELAY_KEY ? 'set' : 'MISSING（除 / 外的端点将返回 503）'}`);
 	console.log(`bili-xyz-relay listening on ${PORT}`);
 	console.log(`  BILIBILI_COOKIE: ${BILI_COOKIE ? 'set (' + BILI_COOKIE.length + ' chars)' : 'MISSING'}`);
 	console.log(`  XIAOYUZHOU_TOKEN: ${XYZ_TOKEN ? 'set (' + XYZ_TOKEN.length + ' chars)' : 'MISSING'}`);
