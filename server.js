@@ -55,9 +55,20 @@ app.get('/diag', async (req, res) => {
 	}
 	try {
 		const r = await fetchJson('https://api.bilibili.com/x/web-interface/nav', {
-			headers: { 'User-Agent': UA_DESKTOP, Referer: 'https://www.bilibili.com/', Accept: 'application/json' },
+			headers: {
+				'User-Agent': UA_DESKTOP,
+				Referer: 'https://www.bilibili.com/',
+				Accept: 'application/json',
+				...(BILI_COOKIE ? { Cookie: BILI_COOKIE } : {}),
+			},
 		});
-		out.bili = { status: r.status, code: r.json?.code, isLogin: r.json?.data?.isLogin };
+		out.bili = {
+			status: r.status,
+			code: r.json?.code,
+			isLogin: r.json?.data?.isLogin,
+			uname: r.json?.data?.uname || null,
+			cookieSent: BILI_COOKIE.length > 0,
+		};
 	} catch (e) {
 		out.bili = { error: e.message };
 	}
